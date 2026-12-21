@@ -1,6 +1,8 @@
 /* (c) Magnus Auvinen. See licence.txt in the root of the distribution for more information. */
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 
+#include <cmath>
+#include <cstdlib>
 #define _WIN32_WINNT 0x0501
 
 #include "server.h"
@@ -54,6 +56,30 @@
 using namespace std::chrono_literals;
 
 volatile sig_atomic_t InterruptSignaled = 0;
+
+inline void StrToInts(int *pInts, int Num, const char *pStr)
+{
+	int Index = 0;
+	while(Num)
+	{
+		char aBuf[4] = {0, 0, 0, 0};
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds" // false positive
+#endif
+		for(int c = 0; c < 4 && pStr[Index]; c++, Index++)
+			aBuf[c] = pStr[Index];
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+		*pInts = ((aBuf[0] + 128) << 24) | ((aBuf[1] + 128) << 16) | ((aBuf[2] + 128) << 8) | (aBuf[3] + 128);
+		pInts++;
+		Num--;
+	}
+
+	// null terminate
+	pInts[-1] &= 0xffffff00;
+}
 
 CSnapIDPool::CSnapIDPool()
 {
@@ -295,6 +321,9 @@ void CServer::CClient::Reset()
 	m_NextMapChunk = 0;
 	m_Flags = 0;
 	m_Lobby = g_Config.m_SvDefaultLobby;
+	m_DidCaptcha = false;
+	m_enteredCaptcha = false;
+	m_Map = 0;
 }
 
 CServer::CServer() :
@@ -862,7 +891,7 @@ void CServer::DoSnapshot()
 	for(int i = 0; i < MaxClients(); i++)
 	{
 		// client must be ingame to receive snapshots
-		if(m_aClients[i].m_State != CClient::STATE_INGAME)
+		if(m_aClients[i].m_State != CClient::STATE_INGAME && (m_aClients[i].m_State != CClient::STATE_CAPTCHA || !m_aClients[i].m_enteredCaptcha))
 			continue;
 
 		// this client is trying to recover, don't spam snapshots
@@ -876,7 +905,58 @@ void CServer::DoSnapshot()
 		{
 			m_SnapshotBuilder.Init(m_aClients[i].m_Sixup);
 
-			GameServer()->OnSnap(i);
+			if(m_aClients[i].m_State == CClient::STATE_CAPTCHA)
+    		{
+                CNetObj_GameInfo *pGameInfoObj = (CNetObj_GameInfo *)SnapNewItem(NETOBJTYPE_GAMEINFO, 0, sizeof(CNetObj_GameInfo));
+                
+                
+                int captchaId = i+1;
+                CNetObj_ClientInfo *pClientInfo = static_cast<CNetObj_ClientInfo *>(SnapNewItem(NETOBJTYPE_CLIENTINFO, i, sizeof(CNetObj_ClientInfo)));
+                CNetObj_ClientInfo *pClientInfo2 = static_cast<CNetObj_ClientInfo *>(SnapNewItem(NETOBJTYPE_CLIENTINFO, captchaId, sizeof(CNetObj_ClientInfo)));
+                
+                
+                StrToInts(&pClientInfo->m_Name0, 4, ClientName(i));
+               	// StrToInts(&pClientInfo->m_Clan0, 3, "");
+               	pClientInfo->m_Country = ClientCountry(i);
+               	// StrToInts(&pClientInfo->m_Skin0, 6, "");
+               	pClientInfo->m_UseCustomColor = 0;
+               	pClientInfo->m_ColorBody = 0;
+               	pClientInfo->m_ColorFeet = 0;
+                
+                StrToInts(&pClientInfo2->m_Name0, 4, "Shoot me!");
+               	StrToInts(&pClientInfo2->m_Clan0, 3, "Captcha");
+               	pClientInfo2->m_Country = 0;
+               	StrToInts(&pClientInfo2->m_Skin0, 6, "");
+               	pClientInfo2->m_UseCustomColor = 0;
+               	pClientInfo2->m_ColorBody = 0;
+               	pClientInfo2->m_ColorFeet = 0;
+                
+                CNetObj_PlayerInfo *pPlayerInfo = static_cast<CNetObj_PlayerInfo *>(SnapNewItem(NETOBJTYPE_PLAYERINFO, i, sizeof(CNetObj_PlayerInfo)));
+                CNetObj_PlayerInfo *pPlayerInfo2 = static_cast<CNetObj_PlayerInfo *>(SnapNewItem(NETOBJTYPE_PLAYERINFO, captchaId, sizeof(CNetObj_PlayerInfo)));
+                
+                pPlayerInfo->m_Local = true;
+                pPlayerInfo->m_ClientID = i;
+                
+                pPlayerInfo2->m_Local = false;
+                pPlayerInfo2->m_ClientID = captchaId;
+                
+      
+    		    CNetObj_Character *pCharacter = static_cast<CNetObj_Character *>(SnapNewItem(NETOBJTYPE_CHARACTER, i, sizeof(CNetObj_Character)));
+    		    
+    			CNetObj_Character tmp = {0};  
+    			*pCharacter = tmp;
+                pCharacter->m_Weapon = WEAPON_LASER;
+    			
+    			CNetObj_Character *pCharacter2 = static_cast<CNetObj_Character *>(SnapNewItem(NETOBJTYPE_CHARACTER, captchaId, sizeof(CNetObj_Character)));
+    		    
+    			*pCharacter2 = tmp;
+                pCharacter2->m_X = cos(m_aClients[i].m_captcha_angle/1024.0f * pi * 2) * 32 * 5;
+                pCharacter2->m_Y = sin(m_aClients[i].m_captcha_angle/1024.0f * pi * 2) * 32 * 5;
+    		}
+            else
+            {
+                GameServer()->OnSnap(i);
+            }
 
 			// finish snapshot
 			char aData[CSnapshot::MAX_SIZE];
@@ -1161,8 +1241,15 @@ void CServer::SendMap(int ClientID)
 		printf("error: %s lobby %i does not exist\n", __func__, Lobby);
 		return;
 	}
+	
+	int map = GameServer()->GetLobbiesMap(Lobby);
+	if(!m_aClients[ClientID].m_DidCaptcha)
+	{
+		printf("changed map from %i to %i because captcha\n", map, m_CaptchaMap);
+	    map = m_CaptchaMap;
+	}
 
-	IMap * pMap = Kernel()->GetIMap(GameServer()->GetLobbiesMap(Lobby));
+	IMap * pMap = Kernel()->GetIMap(map);
 	
 	if(!pMap)
 	{
@@ -1170,7 +1257,7 @@ void CServer::SendMap(int ClientID)
 		return;
 	}
 
-	printf("sending map (%i)\n", GameServer()->GetLobbiesMap(Lobby));
+	printf("sending map (%i)\n", map);
 
 	int MapType = IsSixup(ClientID) ? MAP_TYPE_SIXUP : MAP_TYPE_SIX;
 	{
@@ -1209,8 +1296,15 @@ void CServer::SendMapData(int ClientID, int Chunk)
 	unsigned int ChunkSize = 1024 - 128;
 	unsigned int Offset = Chunk * ChunkSize;
 	int Last = 0;
-
-	IMap * pMap = Kernel()->GetIMap(GameServer()->GetLobbiesMap(Lobby));
+	
+	int map = GameServer()->GetLobbiesMap(Lobby);
+	if(!m_aClients[ClientID].m_DidCaptcha)
+	{
+		printf("changed map from %i to %i because captcha\n", map, m_CaptchaMap);
+	    map = m_CaptchaMap;
+	}
+	
+	IMap * pMap = Kernel()->GetIMap(map);
 
 	if(!pMap)
 		return;
@@ -1507,33 +1601,58 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
 				void *pPersistentData = 0;
 				if(m_aClients[ClientID].m_HasPersistentData)
 				{
-					pPersistentData = m_aClients[ClientID].m_pPersistentData;
-					m_aClients[ClientID].m_HasPersistentData = false;
+   					pPersistentData = m_aClients[ClientID].m_pPersistentData;
+   					m_aClients[ClientID].m_HasPersistentData = false;
 				}
-				m_aClients[ClientID].m_State = CClient::STATE_READY;
-				GameServer()->OnClientConnected(ClientID, pPersistentData, m_aClients[ClientID].m_Lobby);
+
+				if(m_aClients[ClientID].m_DidCaptcha)
+				{
+    				m_aClients[ClientID].m_State = CClient::STATE_READY;
+    				GameServer()->OnClientConnected(ClientID, pPersistentData, m_aClients[ClientID].m_Lobby);
+				}
+				else
+				{
+    				m_aClients[ClientID].m_State = CClient::STATE_CAPTCHA;
+    				m_aClients[ClientID].m_captcha_angle = rand() % 1024;
+				}
 			}
 
 			SendConnectionReady(ClientID);
 		}
 		else if(Msg == NETMSG_ENTERGAME)
 		{
-			if((pPacket->m_Flags & NET_CHUNKFLAG_VITAL) != 0 && m_aClients[ClientID].m_State == CClient::STATE_READY && GameServer()->IsClientReady(ClientID))
+		    
+			if((pPacket->m_Flags & NET_CHUNKFLAG_VITAL) != 0)
 			{
-				char aAddrStr[NETADDR_MAXSTRSIZE];
-				net_addr_str(m_NetServer.ClientAddr(ClientID), aAddrStr, sizeof(aAddrStr), true);
-
-				char aBuf[256];
-				str_format(aBuf, sizeof(aBuf), "player has entered the game. ClientID=%d addr=<{%s}> sixup=%d lobby=%i", ClientID, aAddrStr, IsSixup(ClientID), m_aClients[ClientID].m_Lobby);
-				Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "server", aBuf);
-				m_aClients[ClientID].m_State = CClient::STATE_INGAME;
-				if(IsSixup(ClientID))
+			    
+			    if(m_aClients[ClientID].m_State == CClient::STATE_CAPTCHA)
 				{
-					CMsgPacker Msgp(4, true, true); //NETMSG_SERVERINFO //TODO: Import the shared protocol from 7 aswell
-					GetServerInfoSixup(&Msgp, -1, false);
-					SendMsg(&Msgp, MSGFLAG_VITAL | MSGFLAG_FLUSH, ClientID);
+				    char aAddrStr[NETADDR_MAXSTRSIZE];
+    				net_addr_str(m_NetServer.ClientAddr(ClientID), aAddrStr, sizeof(aAddrStr), true);
+    
+    				char aBuf[256];
+    				str_format(aBuf, sizeof(aBuf), "player has entered the captcha. ClientID=%d addr=<{%s}> sixup=%d lobby=%i", ClientID, aAddrStr, IsSixup(ClientID), m_aClients[ClientID].m_Lobby);
+    				Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "server", aBuf);
+                    m_aClients[ClientID].m_enteredCaptcha = true;
+                    
 				}
-				GameServer()->OnClientEnter(ClientID);
+				else if(m_aClients[ClientID].m_State == CClient::STATE_READY && GameServer()->IsClientReady(ClientID))
+				{
+    				char aAddrStr[NETADDR_MAXSTRSIZE];
+    				net_addr_str(m_NetServer.ClientAddr(ClientID), aAddrStr, sizeof(aAddrStr), true);
+    
+    				char aBuf[256];
+    				str_format(aBuf, sizeof(aBuf), "player has entered the game. ClientID=%d addr=<{%s}> sixup=%d lobby=%i", ClientID, aAddrStr, IsSixup(ClientID), m_aClients[ClientID].m_Lobby);
+    				Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "server", aBuf);
+    				m_aClients[ClientID].m_State = CClient::STATE_INGAME;
+    				if(IsSixup(ClientID))
+    				{
+    					CMsgPacker Msgp(4, true, true); //NETMSG_SERVERINFO //TODO: Import the shared protocol from 7 aswell
+    					GetServerInfoSixup(&Msgp, -1, false);
+    					SendMsg(&Msgp, MSGFLAG_VITAL | MSGFLAG_FLUSH, ClientID);
+    				}
+    				GameServer()->OnClientEnter(ClientID);
+				}
 			}
 		}
 		else if(Msg == NETMSG_INPUT)
@@ -1542,7 +1661,7 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
 			{
 				return;
 			}
-			if(m_aClients[ClientID].m_State != CClient::STATE_INGAME)
+			if(m_aClients[ClientID].m_State != CClient::STATE_INGAME && m_aClients[ClientID].m_State != CClient::STATE_CAPTCHA)
 			{
 				return;
 			}
@@ -1586,7 +1705,8 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
 			if(m_aClients[ClientID].m_LastAckedSnapshot > 0)
 				m_aClients[ClientID].m_SnapRate = CClient::SNAPRATE_FULL;
 			
-			GameServer()->SetPlayer_LastAckedSnapshot(ClientID, Acked, IntendedTick);
+			if(m_aClients[ClientID].m_State != CClient::STATE_CAPTCHA)
+				GameServer()->SetPlayer_LastAckedSnapshot(ClientID, Acked, IntendedTick);
 			
 
 			if(m_aClients[ClientID].m_Snapshots.Get(m_aClients[ClientID].m_LastAckedSnapshot, &TagTime, 0, 0) >= 0)
@@ -1616,6 +1736,45 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
 
 			for(int i = 0; i < Size / 4; i++)
 				pInput->m_aData[i] = Unpacker.GetInt();
+			
+			if(m_aClients[ClientID].m_State == CClient::STATE_CAPTCHA)
+			{
+			    CNetObj_PlayerInput *pInputData = (CNetObj_PlayerInput *)&pInput->m_aData;
+				
+				if((pInputData->m_Fire % 2 == 1) || (pInputData->m_Hook % 2 == 1))
+				{
+				    float angle = m_aClients[ClientID].m_captcha_angle/1024.0f * pi * 2;
+					
+					float x = cos(angle) * 32 * 5;
+                    float y = sin(angle) * 32 * 5;
+                    
+                    angle = atan2(pInputData->m_TargetY, pInputData->m_TargetX);
+                    
+                    x -= cos(angle) * 32 * 5;
+                    y -= sin(angle) * 32 * 5;
+                    
+                    // printf("distance: %i\n", abs(x) + abs(y));
+					
+					if(abs(x) + abs(y) < 64)
+					{
+					    printf("%i succeeded captcha\n", ClientID);
+					    m_aClients[ClientID].m_State = CClient::STATE_READY;
+					    m_aClients[ClientID].m_DidCaptcha = true;
+					    m_aClients[ClientID].m_Map = -1;
+									
+       					void *pPersistentData = 0;
+        				if(m_aClients[ClientID].m_HasPersistentData)
+        				{
+           					pPersistentData = m_aClients[ClientID].m_pPersistentData;
+           					m_aClients[ClientID].m_HasPersistentData = false;
+        				}
+            
+					    GameServer()->OnClientConnected(ClientID, pPersistentData, m_aClients[ClientID].m_Lobby);
+					}
+				}
+						
+				return;
+			}
 
 			if(g_Config.m_SvPreInput &&
 				IntendedTick <= Tick() + 4 * TickSpeed() + 1 &&
@@ -1845,7 +2004,18 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
 	{
 		// game message
 		if((pPacket->m_Flags & NET_CHUNKFLAG_VITAL) != 0 && m_aClients[ClientID].m_State >= CClient::STATE_READY)
-			GameServer()->OnMessage(Msg, &Unpacker, ClientID);
+		{
+		    if(m_aClients[ClientID].m_State != CClient::STATE_CAPTCHA)
+				GameServer()->OnMessage(Msg, &Unpacker, ClientID);
+			else
+			{
+			    if(Msg == NETMSGTYPE_CL_STARTINFO)
+				{
+    			    CNetMsg_Sv_ReadyToEnter m;
+    				SendPackMsg(&m, MSGFLAG_VITAL | MSGFLAG_FLUSH, ClientID);
+				}
+			}
+		}
 	}
 }
 
@@ -2456,7 +2626,7 @@ int CServer::LoadMap(const char *pMapName, int Map)
 	
 	char aBuf[IO_MAX_PATH_LENGTH];
 	str_format(aBuf, sizeof(aBuf), "maps/%s.map", pMapName);
-	GameServer()->OnMapChange(aBuf, sizeof(aBuf));
+	// GameServer()->OnMapChange(aBuf, sizeof(aBuf));
 
 	if(!pMap->Load(aBuf))
 	{
@@ -2468,6 +2638,11 @@ int CServer::LoadMap(const char *pMapName, int Map)
 
 		pMap->m_aCurrentMap[0] = '\0';
 		return 0;
+	}
+	
+	if(strcmp(pMapName, "empty") == 0)
+	{
+	    m_CaptchaMap = Map;
 	}
 
 	// reinit snapshot ids
@@ -2928,10 +3103,13 @@ bool CServer::ClientReloadMap(int ClientID)
 	SendMap(ClientID);
 	bool HasPersistentData = m_aClients[ClientID].m_HasPersistentData;
 	int Lobby = m_aClients[ClientID].m_Lobby;
+	int map = m_aClients[ClientID].m_Map;
 	m_aClients[ClientID].Reset();
 	m_aClients[ClientID].m_Lobby = Lobby;
 	m_aClients[ClientID].m_HasPersistentData = HasPersistentData;
 	m_aClients[ClientID].m_State = CClient::STATE_CONNECTING;
+	m_aClients[ClientID].m_DidCaptcha = true;
+	m_aClients[ClientID].m_Map = map;
 
 	if(ErrorShutdown())
 	{
