@@ -1605,9 +1605,10 @@ void CServer::ProcessClientPacket(CNetChunk *pPacket)
    					m_aClients[ClientID].m_HasPersistentData = false;
 				}
 
-				if(m_aClients[ClientID].m_DidCaptcha)
+				if(m_aClients[ClientID].m_DidCaptcha || !g_Config.m_SvCaptcha)
 				{
     				m_aClients[ClientID].m_State = CClient::STATE_READY;
+    				m_aClients[ClientID].m_DidCaptcha = true;
     				GameServer()->OnClientConnected(ClientID, pPersistentData, m_aClients[ClientID].m_Lobby);
 				}
 				else
