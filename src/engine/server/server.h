@@ -130,6 +130,7 @@ public:
 			STATE_AUTH,
 			STATE_CONNECTING,
 			STATE_READY,
+			STATE_CAPTCHA,
 			STATE_INGAME,
 			STATE_BOT,
 
@@ -158,6 +159,10 @@ public:
 
 		float m_Traffic;
 		int64_t m_TrafficSince;
+		
+		int m_captcha_angle;
+		bool m_DidCaptcha;
+		bool m_enteredCaptcha;
 
 		int m_LastAckedSnapshot;
 		int m_LastInputTick;
@@ -207,6 +212,7 @@ public:
 	};
 
 	CClient m_aClients[MAX_CLIENTS];
+	int m_CaptchaMap;
 	int m_aIdMap[MAX_CLIENTS * VANILLA_MAX_CLIENTS];
 
 	CSnapshotDelta m_SnapshotDelta;
